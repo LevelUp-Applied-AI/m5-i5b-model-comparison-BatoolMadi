@@ -21,6 +21,6 @@
 
 ## Structural Explanation
 
-The disagreement occurs because the Random Forest captures non-linear patterns and feature interactions that the Logistic Regression cannot represent. In this sample, the tree-based model assigns a high churn probability, likely due to a combination of feature thresholds that resemble risky behavior segments seen during training. 
+The disagreement between the Random Forest and Logistic Regression models occurs because the tree-based model can capture non-linear feature interactions and threshold effects, while the linear model assumes a constant linear relationship between features and churn probability. In this sample, the Random Forest likely identified a combination of feature conditions that strongly indicate churn, even if individual feature values are not extreme.
 
-However, the linear model applies a global linear relationship between features and churn probability, resulting in a much lower and more conservative prediction. This shows that the Random Forest is more sensitive to localized patterns, while Logistic Regression smooths predictions across the feature space.
+In contrast, Logistic Regression averages the effect of each feature independently, which leads to a much lower predicted probability for churn in this case.
