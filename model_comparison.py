@@ -14,6 +14,7 @@ Tests:     pytest tests/ -v
 
 import os
 from datetime import datetime
+import json
 
 # Use a non-interactive matplotlib backend so plots save cleanly in CI
 # and on headless environments.
@@ -26,15 +27,17 @@ import pandas as pd
 from joblib import dump
 from sklearn.calibration import CalibrationDisplay
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (PrecisionRecallDisplay, average_precision_score,
                              make_scorer, precision_score, recall_score,
                              f1_score, accuracy_score)
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
+from sklearn.inspection import permutation_importance
+
 
 
 NUMERIC_FEATURES = ["tenure", "monthly_charges", "total_charges",
@@ -58,7 +61,24 @@ def load_and_preprocess(filepath="data/telecom_churn.csv", random_state=42):
     """
     # TODO: Load the CSV, select NUMERIC_FEATURES into X, use `churned` as y,
     #       split 80/20 with stratify=y.
-    pass
+    
+    # Load data
+    df = pd.read_csv(filepath)
+
+    # Features and target
+    X = df[NUMERIC_FEATURES]
+    y = df["churned"]
+
+    # Train/test split (80/20 with stratify)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.2,
+        random_state=random_state,
+        stratify=y
+    )
+
+    return X_train, X_test, y_train, y_test
 
 
 def define_models():
@@ -87,7 +107,39 @@ def define_models():
     # TODO: Build a Pipeline for each model. LR pipelines include
     #       StandardScaler; tree pipelines use 'passthrough' for the
     #       scaler step. All models with randomness use random_state=42.
-    pass
+    models = {
+        "Dummy": Pipeline([
+            ("scaler", "passthrough"),
+            ("model", DummyClassifier(strategy="most_frequent"))
+        ]),
+
+        "LR_default": Pipeline([
+            ("scaler", StandardScaler()),
+            ("model", LogisticRegression(max_iter=1000, random_state=42))
+        ]),
+
+        "LR_balanced": Pipeline([
+            ("scaler", StandardScaler()),
+            ("model", LogisticRegression(class_weight="balanced", max_iter=1000, random_state=42))
+        ]),
+
+        "DT_depth5": Pipeline([
+            ("scaler", "passthrough"),
+            ("model", DecisionTreeClassifier(max_depth=5, random_state=42))
+        ]),
+
+        "RF_default": Pipeline([
+            ("scaler", "passthrough"),
+            ("model", RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42))
+        ]),
+
+        "RF_balanced": Pipeline([
+            ("scaler", "passthrough"),
+            ("model", RandomForestClassifier(n_estimators=100, max_depth=10, class_weight="balanced", random_state=42))
+        ])
+    }
+
+    return models
 
 
 def run_cv_comparison(models, X, y, n_splits=5, random_state=42):
@@ -113,7 +165,47 @@ def run_cv_comparison(models, X, y, n_splits=5, random_state=42):
     # TODO: Create a StratifiedKFold splitter. For each model, loop over
     #       folds: fit on train, predict on val, compute the 5 metrics.
     #       Collect fold scores, compute mean ± std. Return as DataFrame.
-    pass
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+
+    results = []
+
+    for name, model in models.items():
+        acc_scores = []
+        prec_scores = []
+        rec_scores = []
+        f1_scores = []
+        pr_auc_scores = []
+
+        for train_idx, val_idx in skf.split(X, y):
+            X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+            y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+
+            model.fit(X_train, y_train)
+
+            y_pred = model.predict(X_val)
+            y_proba = model.predict_proba(X_val)[:, 1]
+
+            acc_scores.append(accuracy_score(y_val, y_pred))
+            prec_scores.append(precision_score(y_val, y_pred, zero_division=0))
+            rec_scores.append(recall_score(y_val, y_pred, zero_division=0))
+            f1_scores.append(f1_score(y_val, y_pred, zero_division=0))
+            pr_auc_scores.append(average_precision_score(y_val, y_proba))
+
+        results.append({
+            "model": name,
+            "accuracy_mean": np.mean(acc_scores),
+            "accuracy_std": np.std(acc_scores),
+            "precision_mean": np.mean(prec_scores),
+            "precision_std": np.std(prec_scores),
+            "recall_mean": np.mean(rec_scores),
+            "recall_std": np.std(rec_scores),
+            "f1_mean": np.mean(f1_scores),
+            "f1_std": np.std(f1_scores),
+            "pr_auc_mean": np.mean(pr_auc_scores),
+            "pr_auc_std": np.std(pr_auc_scores),
+        })
+
+    return pd.DataFrame(results)
 
 
 def save_comparison_table(results_df, output_path="results/comparison_table.csv"):
@@ -124,7 +216,7 @@ def save_comparison_table(results_df, output_path="results/comparison_table.csv"
         output_path: Destination path.
     """
     # TODO: Save results_df to CSV (with index=False).
-    pass
+    results_df.to_csv(output_path, index=False)
 
 
 def plot_pr_curves_top3(models, X_test, y_test, output_path="results/pr_curves.png"):
@@ -143,7 +235,33 @@ def plot_pr_curves_top3(models, X_test, y_test, output_path="results/pr_curves.p
     # TODO: Compute PR-AUC for each model on the test set. Select the top 3.
     #       Create a figure, plot each with PrecisionRecallDisplay.from_estimator
     #       on the same axes. Title, save, close.
-    pass
+    
+    # Step 1: compute PR-AUC لكل موديل
+    
+    scores = []
+    for name, model in models.items():
+        y_proba = model.predict_proba(X_test)[:, 1]
+        pr_auc = average_precision_score(y_test, y_proba)
+        scores.append((name, pr_auc))
+
+    # Step 2: نرتب ونأخذ top 3
+    top3 = sorted(scores, key=lambda x: x[1], reverse=True)[:3]
+
+    # Step 3: الرسم
+    plt.figure()
+
+    for name, _ in top3:
+        model = models[name]
+        PrecisionRecallDisplay.from_estimator(
+            model,
+            X_test,
+            y_test,
+            name=name
+        )
+
+    plt.title("Precision-Recall Curves (Top 3 Models)")
+    plt.savefig(output_path)
+    plt.close()
 
 
 def plot_calibration_top3(models, X_test, y_test, output_path="results/calibration.png"):
@@ -159,7 +277,32 @@ def plot_calibration_top3(models, X_test, y_test, output_path="results/calibrati
     """
     # TODO: Same top 3 as PR curves. Create a figure, plot each with
     #       CalibrationDisplay.from_estimator. Title, save, close.
-    pass
+    # Step 1: نحسب PR-AUC لكل موديل
+    scores = []
+    for name, model in models.items():
+        y_proba = model.predict_proba(X_test)[:, 1]
+        pr_auc = average_precision_score(y_test, y_proba)
+        scores.append((name, pr_auc))
+
+    # Step 2: نفس top 3
+    top3 = sorted(scores, key=lambda x: x[1], reverse=True)[:3]
+
+    # Step 3: الرسم
+    plt.figure()
+
+    for name, _ in top3:
+        model = models[name]
+        CalibrationDisplay.from_estimator(
+            model,
+            X_test,
+            y_test,
+            n_bins=10,
+            name=name
+        )
+
+    plt.title("Calibration Curves (Top 3 Models)")
+    plt.savefig(output_path)
+    plt.close()
 
 
 def save_best_model(best_model, output_path="results/best_model.joblib"):
@@ -170,7 +313,7 @@ def save_best_model(best_model, output_path="results/best_model.joblib"):
         output_path: Destination path.
     """
     # TODO: Call dump(best_model, output_path).
-    pass
+    dump(best_model, output_path)
 
 
 def log_experiment(results_df, output_path="results/experiment_log.csv"):
@@ -188,7 +331,22 @@ def log_experiment(results_df, output_path="results/experiment_log.csv"):
     #       precision, recall, f1, pr_auc (use the mean values from
     #       results_df), and a timestamp column with the current time.
     #       Save to CSV.
-    pass
+    
+    # إنشاء DataFrame جديد
+    log_df = pd.DataFrame({
+        "model_name": results_df["model"],
+        "accuracy": results_df["accuracy_mean"],
+        "precision": results_df["precision_mean"],
+        "recall": results_df["recall_mean"],
+        "f1": results_df["f1_mean"],
+        "pr_auc": results_df["pr_auc_mean"],
+    })
+
+    # إضافة timestamp
+    log_df["timestamp"] = datetime.now().isoformat()
+
+    # حفظ
+    log_df.to_csv(output_path, index=False)
 
 
 def find_tree_vs_linear_disagreement(rf_model, lr_model, X_test, y_test,
@@ -226,8 +384,234 @@ def find_tree_vs_linear_disagreement(rf_model, lr_model, X_test, y_test,
     #       absolute difference of P(churn=1). Find the sample with the
     #       MAXIMUM difference (must be >= min_diff). Return the dict
     #       with all six fields.
-    pass
+    # Step 1: probabilities
+    rf_proba = rf_model.predict_proba(X_test)[:, 1]
+    lr_proba = lr_model.predict_proba(X_test)[:, 1]
 
+    # Step 2: الفرق
+    diff = np.abs(rf_proba - lr_proba)
+
+    # Step 3: أكبر فرق
+    max_idx = np.argmax(diff)
+
+    if diff[max_idx] < min_diff:
+        return None
+
+    # Step 4: استخراج البيانات
+    sample_features = X_test.iloc[max_idx]
+
+    feature_values = {
+        feature_names[i]: sample_features.iloc[i]
+        for i in range(len(feature_names))
+    }
+
+    return {
+        "sample_idx": int(max_idx),
+        "feature_values": feature_values,
+        "rf_proba": float(rf_proba[max_idx]),
+        "lr_proba": float(lr_proba[max_idx]),
+        "prob_diff": float(diff[max_idx]),
+        "true_label": int(y_test.iloc[max_idx])
+    }
+
+
+def threshold_sweep(model, X_test, y_test, output_path="results/threshold_sweep.png"):
+
+    y_proba = model.predict_proba(X_test)[:, 1]
+
+    thresholds = np.arange(0.1, 0.95, 0.05)
+
+    precisions = []
+    recalls = []
+    f1s = []
+    alerts_per_1000 = []
+
+    for t in thresholds:
+        y_pred = (y_proba >= t).astype(int)
+
+        precision = precision_score(y_test, y_pred, zero_division=0)
+        recall = recall_score(y_test, y_pred, zero_division=0)
+        f1 = f1_score(y_test, y_pred, zero_division=0)
+
+        alert_rate = np.mean(y_pred)
+        alerts_1000 = alert_rate * 1000
+
+        precisions.append(precision)
+        recalls.append(recall)
+        f1s.append(f1)
+        alerts_per_1000.append(alerts_1000)
+
+    valid = [
+        (t, r) for t, r, a in zip(thresholds, recalls, alerts_per_1000)
+        if a <= 15   # 150 / 1000 = 15
+    ]
+
+    best_threshold = max(valid, key=lambda x: x[1])[0]
+
+    #  plot
+    plt.figure()
+
+    plt.plot(thresholds, recalls, label="Recall")
+    plt.plot(thresholds, precisions, label="Precision")
+    plt.plot(thresholds, f1s, label="F1")
+    plt.plot(thresholds, alerts_per_1000, label="Alerts per 1000")
+
+    plt.axvline(best_threshold, linestyle="--", label=f"Chosen threshold={best_threshold}")
+
+    plt.title("Threshold Optimization")
+    plt.legend()
+    plt.savefig(output_path)
+    plt.close()
+
+    return best_threshold
+
+def permutation_importance_analysis(models, X_test, y_test, output_path="results/permutation_importance.png"):
+
+    # Step 1: compute PR-AUC لكل موديل ونختار top 3
+    scores = []
+    for name, model in models.items():
+        y_proba = model.predict_proba(X_test)[:, 1]
+        pr_auc = average_precision_score(y_test, y_proba)
+        scores.append((name, pr_auc))
+
+    top3_names = [x[0] for x in sorted(scores, key=lambda x: x[1], reverse=True)[:3]]
+
+    importance_data = {}
+
+    # Step 2: permutation importance لكل موديل
+    for name in top3_names:
+        model = models[name]
+
+        result = permutation_importance(
+            model,
+            X_test,
+            y_test,
+            scoring="average_precision",
+            n_repeats=10,
+            random_state=42
+        )
+
+        importance_data[name] = result.importances_mean
+
+    # Step 3: DataFrame
+    df = pd.DataFrame(importance_data, index=X_test.columns)
+
+    # Step 4: top 8 features (overall importance)
+    top_features = df.mean(axis=1).sort_values(ascending=False).head(8).index
+    df_top = df.loc[top_features]
+
+    # Step 5: plot grouped bar chart
+    df_top.plot(kind="bar", figsize=(10, 6))
+
+    plt.title("Permutation Importance (Top 3 Models)")
+    plt.ylabel("Importance")
+    plt.tight_layout()
+    plt.savefig(output_path)
+    plt.close()
+
+
+
+class ModelSelector:
+    def __init__(self, config_path):
+        with open(config_path, "r") as f:
+            self.config = json.load(f)
+
+        self.models = self._build_models()
+
+        self.run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.output_dir = f"results/experiment_{self.run_id}"
+        os.makedirs(self.output_dir, exist_ok=True)
+
+    # -------------------------
+    # MODEL REGISTRY
+    # -------------------------
+    def _build_models(self):
+        models = {}
+
+        for m in self.config["models"]:
+            name = m["name"]
+            mtype = m["type"]
+            params = m.get("params", {})
+
+            if mtype == "logistic_regression":
+                models[name] = Pipeline([
+                    ("scaler", StandardScaler()),
+                    ("model", LogisticRegression(**params))
+                ])
+
+            elif mtype == "random_forest":
+                models[name] = Pipeline([
+                    ("scaler", "passthrough"),
+                    ("model", RandomForestClassifier(**params))
+                ])
+
+            elif mtype == "decision_tree":
+                models[name] = Pipeline([
+                    ("scaler", "passthrough"),
+                    ("model", DecisionTreeClassifier(**params))
+                ])
+
+            elif mtype == "dummy":
+                models[name] = Pipeline([
+                    ("scaler", "passthrough"),
+                    ("model", DummyClassifier(**params))
+                ])
+
+            elif mtype == "gradient_boosting":
+                models[name] = Pipeline([
+                    ("scaler", "passthrough"),
+                    ("model", GradientBoostingClassifier(**params))
+                ])
+
+        return models
+
+    # -------------------------
+    # CROSS VALIDATION
+    # -------------------------
+    def run_cv(self, X, y):
+        cv = StratifiedKFold(
+            n_splits=self.config.get("cv_splits", 5),
+            shuffle=True,
+            random_state=self.config.get("random_state", 42)
+        )
+
+        results = []
+
+        for name, model in self.models.items():
+            acc, prec, rec, f1, pr = [], [], [], [], []
+
+            for tr, val in cv.split(X, y):
+                X_tr, X_val = X.iloc[tr], X.iloc[val]
+                y_tr, y_val = y.iloc[tr], y.iloc[val]
+
+                model.fit(X_tr, y_tr)
+
+                y_pred = model.predict(X_val)
+                y_proba = model.predict_proba(X_val)[:, 1]
+
+                acc.append(accuracy_score(y_val, y_pred))
+                prec.append(precision_score(y_val, y_pred, zero_division=0))
+                rec.append(recall_score(y_val, y_pred, zero_division=0))
+                f1.append(f1_score(y_val, y_pred, zero_division=0))
+                pr.append(average_precision_score(y_val, y_proba))
+
+            results.append({
+                "model": name,
+                "accuracy_mean": sum(acc)/len(acc),
+                "precision_mean": sum(prec)/len(prec),
+                "recall_mean": sum(rec)/len(rec),
+                "f1_mean": sum(f1)/len(f1),
+                "pr_auc_mean": sum(pr)/len(pr),
+            })
+
+        return pd.DataFrame(results)
+
+    # -------------------------
+    # SAVE
+    # -------------------------
+    def save_results(self, df):
+        path = os.path.join(self.output_dir, "comparison.csv")
+        df.to_csv(path, index=False)
 
 def main():
     """Orchestrate all 9 integration tasks. Run with: python model_comparison.py"""
@@ -327,6 +711,46 @@ def main():
     print("\n--- All results saved to results/ ---")
     print("Write your decision memo in the PR description (Task 10).")
 
+    # =========================
+    # Tier 1 — Threshold Optimization
+    # =========================
 
+    print("\n--- Tier 1: Threshold Optimization ---")
+    best_threshold = threshold_sweep(
+        fitted_models["RF_default"],  # recommended model
+        X_test,
+        y_test,
+        output_path="results/threshold_sweep.png"
+    )
+
+    print(f"\nBest threshold (deployment): {best_threshold}")
+
+    # =========================
+    # Tier 2 — Permutation Importance and Model Explanation
+    # =========================
+
+    print("\n--- Tier 2: Permutation Importance Analysis ---")
+    permutation_importance_analysis(
+    fitted_models,
+    X_test,
+    y_test,
+    output_path="results/permutation_importance.png"
+    )
+    print("Permutation importance plot saved to results/permutation_importance.png")
+
+    # =========================
+    # Tier 3 —  Build a Model Selection Framework
+    # =========================
+
+    selector = ModelSelector("config_base.json")
+
+    results = selector.run_cv(X_train, y_train)
+
+    print(results)
+
+    selector.save_results(results)
+    print(f"Model comparison results saved to {selector.output_dir}/comparison.csv")
+
+    print("\nTier 3 completed successfully: Model Selection Framework executed and results saved.")
 if __name__ == "__main__":
     main()
